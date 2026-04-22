@@ -125,6 +125,7 @@ pub const Action = union(Key) {
     kitty_color_report: kitty.color.OSC,
     color_operation: ColorOperation,
     semantic_prompt: SemanticPrompt,
+    kitty_clipboard_protocol: osc.Command.KittyClipboardProtocol,
 
     pub const Key = lib.Enum(
         lib.target,
@@ -222,6 +223,7 @@ pub const Action = union(Key) {
             "kitty_color_report",
             "color_operation",
             "semantic_prompt",
+            "kitty_clipboard_protocol",
         },
     );
 
@@ -2057,10 +2059,14 @@ pub fn Stream(comptime H: type) type {
                 .conemu_output_environment_variable,
                 .conemu_run_process,
                 .kitty_text_sizing,
-                .kitty_clipboard_protocol,
                 .context_signal,
                 => {
                     log.debug("unimplemented OSC callback: {}", .{cmd});
+                },
+
+                .kitty_clipboard_protocol => |v| {
+                    log.debug("OSC 5522 dispatch: metadata={s}", .{v.metadata});
+                    self.handler.vt(.kitty_clipboard_protocol, v);
                 },
 
                 .invalid => {

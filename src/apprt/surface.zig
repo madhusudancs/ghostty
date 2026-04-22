@@ -37,6 +37,26 @@ pub const Message = union(enum) {
         req: WriteReq,
     },
 
+    /// Read clipboard contents via OSC 5522 (Kitty clipboard protocol) and
+    /// send back to the pty as OSC 5522 responses.
+    ///
+    /// mime_type_len == 0 means "any available type" (prefer images over text).
+    /// Otherwise mime_type[0..mime_type_len] is the requested MIME type.
+    clipboard_read_osc5522: struct {
+        clipboard_type: apprt.Clipboard,
+        mime_type: [128:0]u8,
+        mime_type_len: u8,
+    },
+
+    /// Write clipboard contents via OSC 5522. The data is already decoded
+    /// (not base64). mime_type[0..mime_type_len] is the MIME type.
+    clipboard_write_osc5522: struct {
+        clipboard_type: apprt.Clipboard,
+        mime_type: [128:0]u8,
+        mime_type_len: u8,
+        req: WriteReq,
+    },
+
     /// Change the configuration to the given configuration. The pointer is
     /// not valid after receiving this message so any config must be used
     /// and derived immediately.

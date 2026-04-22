@@ -67,6 +67,7 @@ pub const ClipboardRequestType = enum(u8) {
     paste,
     osc_52_read,
     osc_52_write,
+    osc_5522_read,
 };
 
 /// Clipboard request. This is used to request clipboard contents and must
@@ -80,6 +81,15 @@ pub const ClipboardRequest = union(ClipboardRequestType) {
 
     /// A request to write clipboard contents via OSC 52.
     osc_52_write: Clipboard,
+
+    /// A request to read clipboard via OSC 5522 (Kitty clipboard protocol).
+    /// The requested MIME type is stored in mime_type[0..mime_type_len].
+    /// mime_type_len == 0 means any available image/binary type.
+    osc_5522_read: struct {
+        clipboard_type: Clipboard,
+        mime_type: [128:0]u8,
+        mime_type_len: u8,
+    },
 
     /// Make this a valid gobject if we're in a GTK environment.
     pub const getGObjectType = switch (build_config.app_runtime) {

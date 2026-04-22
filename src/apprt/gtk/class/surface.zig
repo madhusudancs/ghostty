@@ -3785,6 +3785,12 @@ const Clipboard = struct {
             clipboard_type,
         ) orelse return false;
 
+        // OSC 5522 (Kitty clipboard protocol) reads use a raw MIME-type
+        // async path that can return binary data such as images.
+        if (state == .osc_5522_read) {
+            return requestOSC5522(self, clipboard, state);
+        }
+
         // For paste requests, check if clipboard has text format available.
         // This is a synchronous check that allows performable keybinds to
         // pass through when the clipboard contains non-text content (e.g., images).
@@ -3817,6 +3823,197 @@ const Clipboard = struct {
 
         return true;
     }
+
+    /// Start an OSC 5522 clipboard read using GDK's raw MIME-type API so
+    /// that binary content (e.g. images) can be retrieved.
+    fn requestOSC5522(
+        self: *Surface,
+        clipboard: *gdk.Clipboard,
+        state: apprt.ClipboardRequest,
+    ) Allocator.Error!bool {
+        log.debug("OSC 5522 requestOSC5522: starting", .{});
+        const req = state.osc_5522_read;
+        const formats = clipboard.getFormats();
+
+        // Determine which MIME type to request.
+        const chosen_mime_z: [*:0]const u8 = mime: {
+            if (req.mime_type_len == 0) {
+                // Terminal requested any type — prefer images, fall back to text.
+                const preferred = [_][*:0]const u8{
+                    "image/png",
+                    "image/jpeg",
+                    "image/gif",
+                    "image/webp",
+                    "text/plain",
+                };
+                for (preferred) |m| {
+                    if (formats.containMimeType(m) != 0) break :mime m;
+                }
+                log.debug("OSC 5522 read: no suitable MIME type found in clipboard", .{});
+                return false;
+            } else {
+                // Terminal requested a specific MIME type.
+                // req.mime_type is [128:0]u8 so it is already null-terminated.
+                const m: [*:0]const u8 = @ptrCast(&req.mime_type);
+                if (formats.containMimeType(m) == 0) {
+                    log.debug("OSC 5522 read: requested MIME type not in clipboard", .{});
+                    return false;
+                }
+                break :mime m;
+            }
+        };
+
+        const alloc = Application.default().allocator();
+        const ud = try alloc.create(OSC5522Request);
+        errdefer alloc.destroy(ud);
+
+        ud.* = .{ .self = self.ref() };
+        errdefer self.unref();
+
+        // Copy the chosen MIME type into the request for use by the callback.
+        const mime_len = std.mem.len(chosen_mime_z);
+        @memcpy(ud.mime[0..mime_len], chosen_mime_z[0..mime_len]);
+        ud.mime[mime_len] = 0;
+
+        // GDK readAsync expects a NULL-terminated array of MIME type pointers.
+        // We store it in the heap-allocated request so it outlives this function.
+        ud.mime_types[0] = @ptrCast(&ud.mime);
+        ud.mime_types[1] = null;
+
+        log.debug("OSC 5522 calling clipboard.readAsync for mime={s}", .{
+            std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&ud.mime)), 0),
+        });
+        clipboard.readAsync(
+            @as([*][*:0]const u8, @ptrCast(&ud.mime_types)),
+            glib.PRIORITY_DEFAULT,
+            null,
+            clipboardReadAsyncOSC5522,
+            ud,
+        );
+        log.debug("OSC 5522 clipboard.readAsync returned (async in flight)", .{});
+
+        return true;
+    }
+
+    /// Phase 1 callback: `gdk_clipboard_read_async` finished — we have a
+    /// GInputStream.  Start an async splice from that stream into a
+    /// GMemoryOutputStream so we never block the GTK main loop.
+    fn clipboardReadAsyncOSC5522(
+        source: ?*gobject.Object,
+        res: *gio.AsyncResult,
+        ud: ?*anyopaque,
+    ) callconv(.c) void {
+        log.debug("OSC 5522 clipboardReadAsyncOSC5522 callback fired", .{});
+        const clipboard = gobject.ext.cast(
+            gdk.Clipboard,
+            source orelse return,
+        ) orelse return;
+        const req: *OSC5522Request = @ptrCast(@alignCast(ud orelse return));
+        const alloc = Application.default().allocator();
+
+        var out_mime: [*:0]const u8 = undefined;
+        var gerr: ?*glib.Error = null;
+        const in_stream = clipboard.readFinish(res, &out_mime, &gerr) orelse {
+            alloc.destroy(req);
+            req.self.unref();
+            if (gerr) |err| {
+                defer err.free();
+                log.warn("OSC 5522 read: clipboard.readFinish failed: {s}", .{
+                    err.f_message orelse "(no message)",
+                });
+            } else {
+                log.warn("OSC 5522 read: clipboard.readFinish returned null with no error", .{});
+            }
+            return;
+        };
+        // in_stream is closed by the splice (close_source = true).
+
+        // Copy the actual MIME type into req.mime so it outlives this frame.
+        const actual_mime_z = std.mem.sliceTo(out_mime, 0);
+        const copy_len = @min(actual_mime_z.len, req.mime.len - 1);
+        @memcpy(req.mime[0..copy_len], actual_mime_z[0..copy_len]);
+        req.mime[copy_len] = 0;
+
+        // Create a resizable memory output stream to collect all data.
+        const mem_stream = gio.MemoryOutputStream.newResizable();
+
+        // Kick off async splice: input → memory.  Ghostty's GTK main loop
+        // will invoke clipboardSpliceOSC5522 when all data has been read.
+        log.debug("OSC 5522 starting spliceAsync", .{});
+        mem_stream.as(gio.OutputStream).spliceAsync(
+            in_stream,
+            .{ .close_source = true, .close_target = true },
+            glib.PRIORITY_DEFAULT,
+            null,
+            clipboardSpliceOSC5522,
+            req,
+        );
+    }
+
+    /// Phase 2 callback: all clipboard bytes have been spliced into the
+    /// GMemoryOutputStream.  Extract the data and send the OSC 5522 response.
+    fn clipboardSpliceOSC5522(
+        source: ?*gobject.Object,
+        res: *gio.AsyncResult,
+        ud: ?*anyopaque,
+    ) callconv(.c) void {
+        log.debug("OSC 5522 clipboardSpliceOSC5522 callback fired", .{});
+        const mem_out = gobject.ext.cast(
+            gio.MemoryOutputStream,
+            source orelse return,
+        ) orelse return;
+        defer mem_out.unref();
+
+        const req: *OSC5522Request = @ptrCast(@alignCast(ud orelse return));
+        const alloc = Application.default().allocator();
+        defer alloc.destroy(req);
+        defer req.self.unref();
+
+        // Finish the splice — check for errors.
+        var gerr: ?*glib.Error = null;
+        const bytes_spliced = mem_out.as(gio.OutputStream).spliceFinish(res, &gerr);
+        if (bytes_spliced < 0) {
+            if (gerr) |err| {
+                defer err.free();
+                log.warn("OSC 5522 read: splice failed: {s}", .{
+                    err.f_message orelse "(no message)",
+                });
+            }
+            return;
+        }
+
+        // Retrieve the data from the memory stream.
+        const data_size = mem_out.getDataSize();
+        const data_raw = mem_out.getData();
+        const data: []const u8 = if (data_raw) |p|
+            @as([*]const u8, @ptrCast(p))[0..data_size]
+        else
+            &.{};
+
+        const actual_mime = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&req.mime)), 0);
+        log.debug("OSC 5522 splice complete: mime={s} bytes={}", .{ actual_mime, data_size });
+
+        const surface = req.self.private().core_surface orelse {
+            log.warn("OSC 5522 read: core_surface is null", .{});
+            return;
+        };
+        surface.completeOSC5522Read(data, actual_mime) catch |err| {
+            log.warn("OSC 5522 read: completeOSC5522Read failed: {}", .{err});
+        };
+    }
+
+    /// The request we send as userdata through the OSC 5522 async read chain.
+    const OSC5522Request = struct {
+        /// "Self" is reffed so we can't dispose it until the final callback fires.
+        self: *Surface,
+        /// Storage for the chosen/actual MIME type string (null-terminated).
+        /// Initially filled with the requested MIME; overwritten with the actual
+        /// MIME type returned by gdk_clipboard_read_finish.
+        mime: [256:0]u8 = std.mem.zeroes([256:0]u8),
+        /// NULL-terminated array of MIME type pointers for gdk_clipboard_read_async.
+        /// Index 0 points to mime[], index 1 is null.
+        mime_types: [2]?[*:0]const u8 = .{ null, null },
+    };
 
     /// Paste explicit text directly into the surface, regardless of the
     /// actual clipboard contents.
@@ -3880,7 +4077,7 @@ const Clipboard = struct {
             .{
                 .request = &req,
                 .@"can-remember" = switch (req) {
-                    .osc_52_read, .osc_52_write => true,
+                    .osc_52_read, .osc_52_write, .osc_5522_read => true,
                     .paste => false,
                 },
                 .@"clipboard-contents" = contents_buf,
@@ -3916,7 +4113,7 @@ const Clipboard = struct {
 
         // Handle remember
         if (remember) switch (req.*) {
-            .osc_52_read => surface.config.clipboard_read = .allow,
+            .osc_52_read, .osc_5522_read => surface.config.clipboard_read = .allow,
             .osc_52_write => surface.config.clipboard_write = .allow,
             .paste => {},
         };
@@ -3955,7 +4152,7 @@ const Clipboard = struct {
 
         // Handle remember
         if (remember) switch (req.*) {
-            .osc_52_read => surface.config.clipboard_read = .deny,
+            .osc_52_read, .osc_5522_read => surface.config.clipboard_read = .deny,
             .osc_52_write => surface.config.clipboard_write = .deny,
             .paste => @panic("paste should not be able to be remembered"),
         };

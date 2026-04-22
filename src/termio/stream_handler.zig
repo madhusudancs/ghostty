@@ -73,6 +73,10 @@ pub const StreamHandler = struct {
     /// The tmux control mode viewer state.
     tmux_viewer: if (tmux_enabled) ?*terminal.tmux.Viewer else void = if (tmux_enabled) null else {},
 
+    /// State for an in-progress OSC 5522 write operation. Allocated when
+    /// type=write is received, freed on completion or next type=write.
+    osc5522_write: ?*OSC5522WriteState = null,
+
     /// This is set to true when a message was written to the termio
     /// mailbox. This can be used by callers to determine if they need
     /// to wake up the termio thread.
@@ -87,6 +91,35 @@ pub const StreamHandler = struct {
     /// True if we have tmux control mode built in.
     pub const tmux_enabled = terminal.options.tmux_control_mode;
 
+    /// State for an OSC 5522 (Kitty clipboard protocol) write operation.
+    /// Tracks accumulated data per MIME type until the write is finalised.
+    const OSC5522WriteState = struct {
+        alloc: Allocator,
+        /// Current MIME type being accumulated (heap-allocated, may be null
+        /// before the first wdata arrives).
+        mime_type: ?[]u8 = null,
+        /// Accumulated raw (decoded) data for the current MIME type.
+        data: std.ArrayList(u8),
+        /// Clipboard target.
+        clipboard_type: apprt.Clipboard = .standard,
+
+        pub fn init(alloc: Allocator, clipboard_type: apprt.Clipboard) !*OSC5522WriteState {
+            const self = try alloc.create(OSC5522WriteState);
+            self.* = .{
+                .alloc = alloc,
+                .data = .empty,
+                .clipboard_type = clipboard_type,
+            };
+            return self;
+        }
+
+        pub fn deinit(self: *OSC5522WriteState) void {
+            if (self.mime_type) |m| self.alloc.free(m);
+            self.data.deinit(self.alloc);
+            self.alloc.destroy(self);
+        }
+    };
+
     pub fn deinit(self: *StreamHandler) void {
         self.apc.deinit();
         self.dcs.deinit();
@@ -96,6 +129,7 @@ pub const StreamHandler = struct {
             self.alloc.destroy(viewer);
             self.tmux_viewer = null;
         }
+        if (self.osc5522_write) |w| w.deinit();
     }
 
     /// This queues a render operation with the renderer thread. The render
@@ -330,6 +364,7 @@ pub const StreamHandler = struct {
             .progress_report => self.progressReport(value),
             .start_hyperlink => try self.startHyperlink(value.uri, value.id),
             .clipboard_contents => try self.clipboardContents(value.kind, value.data),
+            .kitty_clipboard_protocol => try self.kittyClipboardProtocol(value),
             .semantic_prompt => try self.semanticPrompt(value),
             .mouse_shape => try self.setMouseShape(value),
             .configure_charset => self.configureCharset(value.slot, value.charset),
@@ -1069,6 +1104,145 @@ pub const StreamHandler = struct {
                 .clipboard_type = clipboard_type,
             },
         });
+    }
+
+    fn kittyClipboardProtocol(
+        self: *StreamHandler,
+        cmd: terminal.osc.Command.KittyClipboardProtocol,
+    ) !void {
+        log.debug("OSC 5522 kittyClipboardProtocol: metadata={s}", .{cmd.metadata});
+        const op = cmd.readOption(.type) orelse {
+            log.warn("OSC 5522: missing type option, ignoring", .{});
+            return;
+        };
+
+        const clipboard_type: apprt.Clipboard =
+            if (cmd.readOption(.loc) == .primary) .primary else .standard;
+
+        switch (op) {
+            .read => {
+                // App is requesting clipboard data. Decode the optional MIME
+                // type filter and ask the surface to read the clipboard.
+                const enc = std.base64.standard.Decoder;
+
+                var msg: apprt.surface.Message = .{
+                    .clipboard_read_osc5522 = .{
+                        .clipboard_type = clipboard_type,
+                        .mime_type = @splat(0),
+                        .mime_type_len = 0,
+                    },
+                };
+
+                if (cmd.readOption(.mime)) |mime_b64| {
+                    const max_len = msg.clipboard_read_osc5522.mime_type.len;
+                    const decoded_len = enc.calcSizeForSlice(mime_b64) catch {
+                        log.warn("OSC 5522 read: invalid base64 mime, ignoring", .{});
+                        return;
+                    };
+                    if (decoded_len > max_len - 1) {
+                        log.warn("OSC 5522 read: mime type too long ({} bytes), ignoring", .{decoded_len});
+                        return;
+                    }
+                    _ = enc.decode(
+                        msg.clipboard_read_osc5522.mime_type[0..decoded_len],
+                        mime_b64,
+                    ) catch {
+                        log.warn("OSC 5522 read: base64 decode failed, ignoring", .{});
+                        return;
+                    };
+                    msg.clipboard_read_osc5522.mime_type_len = @intCast(decoded_len);
+                }
+
+                self.surfaceMessageWriter(msg);
+            },
+
+            .write => {
+                // App is starting a write operation. Clear any prior write
+                // state and send OK acknowledgment back to the PTY.
+                if (self.osc5522_write) |w| w.deinit();
+                self.osc5522_write = try OSC5522WriteState.init(self.alloc, clipboard_type);
+                self.messageWriter(.{ .write_stable = "\x1b]5522;type=write:status=OK\x1b\\" });
+            },
+
+            .wdata => {
+                // Data chunk for an ongoing write. Decode base64 payload and
+                // accumulate. An empty/missing payload signals end-of-write.
+                const state = self.osc5522_write orelse {
+                    log.warn("OSC 5522 wdata without preceding type=write, ignoring", .{});
+                    return;
+                };
+
+                const payload = cmd.payload orelse {
+                    try self.finaliseOSC5522Write();
+                    return;
+                };
+
+                if (payload.len == 0) {
+                    try self.finaliseOSC5522Write();
+                    return;
+                }
+
+                // Decode MIME type if provided, updating the tracked type.
+                if (cmd.readOption(.mime)) |mime_b64| {
+                    const enc = std.base64.standard.Decoder;
+                    const decoded_len = enc.calcSizeForSlice(mime_b64) catch return;
+                    if (state.mime_type) |m| self.alloc.free(m);
+                    const mime_buf = try self.alloc.alloc(u8, decoded_len);
+                    errdefer self.alloc.free(mime_buf);
+                    _ = enc.decode(mime_buf, mime_b64) catch {
+                        self.alloc.free(mime_buf);
+                        return;
+                    };
+                    state.mime_type = mime_buf;
+                }
+
+                // Decode base64 payload and accumulate.
+                const enc = std.base64.standard.Decoder;
+                const decoded_len = enc.calcSizeForSlice(payload) catch return;
+                const old_len = state.data.items.len;
+                try state.data.resize(state.alloc, old_len + decoded_len);
+                _ = enc.decode(state.data.items[old_len..], payload) catch {
+                    state.data.resize(state.alloc, old_len) catch {};
+                    return;
+                };
+            },
+
+            .walias => {
+                // MIME type alias mapping: not yet implemented.
+                log.debug("OSC 5522 walias: not implemented, ignoring", .{});
+            },
+        }
+    }
+
+    fn finaliseOSC5522Write(self: *StreamHandler) !void {
+        const state = self.osc5522_write orelse return;
+        defer {
+            state.deinit();
+            self.osc5522_write = null;
+        }
+
+        const mime = state.mime_type orelse "application/octet-stream";
+        const data = state.data.items;
+
+        // Send the clipboard write message to the surface.
+        var msg: apprt.surface.Message = .{
+            .clipboard_write_osc5522 = .{
+                .clipboard_type = state.clipboard_type,
+                .mime_type = @splat(0),
+                .mime_type_len = 0,
+                .req = try apprt.surface.Message.WriteReq.init(self.alloc, data),
+            },
+        };
+        const copy_len = @min(mime.len, msg.clipboard_write_osc5522.mime_type.len - 1);
+        @memcpy(msg.clipboard_write_osc5522.mime_type[0..copy_len], mime[0..copy_len]);
+        msg.clipboard_write_osc5522.mime_type_len = @intCast(copy_len);
+        self.surfaceMessageWriter(msg);
+
+        // Acknowledge write completion to the PTY.
+        self.messageWriter(try termio.Message.writeReq(
+            self.alloc,
+            "\x1b]5522;type=write:status=DONE\x1b\\",
+        ));
     }
 
     fn semanticPrompt(

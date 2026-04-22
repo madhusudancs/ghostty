@@ -1064,6 +1064,43 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             },
         },
 
+        .clipboard_read_osc5522 => |req| {
+            if (self.config.clipboard_read == .deny) {
+                log.info("OSC 5522 read: clipboard-read is set to deny, ignoring", .{});
+                return;
+            }
+            _ = try self.startClipboardRequest(req.clipboard_type, .{
+                .osc_5522_read = .{
+                    .clipboard_type = req.clipboard_type,
+                    .mime_type = req.mime_type,
+                    .mime_type_len = req.mime_type_len,
+                },
+            });
+        },
+
+        .clipboard_write_osc5522 => |w| {
+            const mime = w.mime_type[0..w.mime_type_len];
+            const raw_data: []const u8 = switch (w.req) {
+                .small => |v| v.data[0..v.len],
+                .stable => |v| v,
+                .alloc => |v| v.data,
+            };
+            defer if (w.req == .alloc) w.req.alloc.alloc.free(w.req.alloc.data);
+
+            // Create null-terminated copies for setClipboard.
+            const mime_z = try self.alloc.dupeZ(u8, mime);
+            defer self.alloc.free(mime_z);
+            const data_z = try self.alloc.allocSentinel(u8, raw_data.len, 0);
+            defer self.alloc.free(data_z);
+            @memcpy(data_z, raw_data);
+
+            self.rt_surface.setClipboard(
+                w.clipboard_type,
+                &.{.{ .mime = mime_z, .data = data_z }},
+                false,
+            ) catch |err| log.err("OSC 5522 write: setClipboard failed err={}", .{err});
+        },
+
         .pwd_change => |w| {
             defer w.deinit();
 
@@ -6007,6 +6044,11 @@ pub fn completeClipboardRequest(
             .mime = "text/plain",
             .data = data,
         }}, !confirmed),
+
+        // OSC 5522 reads do not complete via this path — they go directly
+        // to completeOSC5522Read from the apprt clipboard callback.
+        // If somehow reached (e.g., embedded runtime providing text), ignore.
+        .osc_5522_read => {},
     }
 }
 
@@ -6026,6 +6068,13 @@ fn startClipboardRequest(
         .osc_52_read => if (self.config.clipboard_read == .deny) {
             log.info(
                 "application attempted to read clipboard, but 'clipboard-read' is set to deny",
+                .{},
+            );
+            return false;
+        },
+        .osc_5522_read => if (self.config.clipboard_read == .deny) {
+            log.info(
+                "OSC 5522 read: clipboard-read is set to deny",
                 .{},
             );
             return false;
@@ -6160,6 +6209,59 @@ fn completeClipboardReadOSC52(
         self.alloc,
         buf,
     ), .unlocked);
+}
+
+/// Complete an OSC 5522 (Kitty clipboard protocol) read request by sending
+/// the DATA and DONE escape sequences back to the PTY.
+///
+/// This is called directly by the apprt clipboard callback, bypassing
+/// completeClipboardRequest (which uses null-terminated strings unsuitable
+/// for binary data).
+pub fn completeOSC5522Read(
+    self: *Surface,
+    data: []const u8,
+    mime_type: []const u8,
+) !void {
+    log.debug("OSC 5522 completeOSC5522Read: mime_type={s} data_len={}", .{ mime_type, data.len });
+    const enc = std.base64.standard.Encoder;
+
+    // Base64-encode the MIME type for the response header.
+    const mime_b64_size = enc.calcSize(mime_type.len);
+    const mime_b64_buf = try self.alloc.alloc(u8, mime_b64_size);
+    defer self.alloc.free(mime_b64_buf);
+    const mime_b64 = enc.encode(mime_b64_buf, mime_type);
+
+    // Base64-encode the payload.
+    const data_b64_size = enc.calcSize(data.len);
+
+    // Build the DATA response:
+    //   ESC ] 5522 ; type=read:status=DATA:mime=<b64_mime> ; <b64_data> ESC \
+    const prefix = try std.fmt.allocPrint(
+        self.alloc,
+        "\x1b]5522;type=read:status=DATA:mime={s};",
+        .{mime_b64},
+    );
+    defer self.alloc.free(prefix);
+
+    const data_response = try self.alloc.alloc(
+        u8,
+        prefix.len + data_b64_size + 2, // 2 for ST: ESC \
+    );
+    defer self.alloc.free(data_response);
+
+    @memcpy(data_response[0..prefix.len], prefix);
+    const encoded = enc.encode(data_response[prefix.len .. prefix.len + data_b64_size], data);
+    assert(encoded.len == data_b64_size);
+    data_response[prefix.len + data_b64_size] = '\x1b';
+    data_response[prefix.len + data_b64_size + 1] = '\\';
+
+    self.queueIo(try termio.Message.writeReq(
+        self.alloc,
+        data_response,
+    ), .unlocked);
+
+    // Send DONE response — use write_stable since the string is static.
+    self.queueIo(.{ .write_stable = "\x1b]5522;type=read:status=DONE\x1b\\" }, .unlocked);
 }
 
 fn showDesktopNotification(self: *Surface, title: [:0]const u8, body: [:0]const u8) !void {

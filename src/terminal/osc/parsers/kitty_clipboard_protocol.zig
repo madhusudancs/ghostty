@@ -15,6 +15,9 @@ const encoding = @import("../encoding.zig");
 const log = std.log.scoped(.kitty_clipboard_protocol);
 
 pub const OSC = struct {
+    /// Not exposed via the C ABI (contains Zig slices).
+    pub const C = void;
+
     /// The raw metadata that was received. It can be parsed by using the `readOption` method.
     metadata: []const u8,
     /// The raw payload. It may be Base64 encoded, check the `e` option.
