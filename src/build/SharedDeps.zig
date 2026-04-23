@@ -250,6 +250,17 @@ pub fn add(
                     b.allocator,
                     fontconfig_dep.artifact("fontconfig").getEmittedBin(),
                 );
+
+                // Hide Fc* symbols from the dynamic symbol table to prevent
+                // symbol interposition. When fontconfig is bundled statically,
+                // its symbols appear in the executable's .dynsym with higher
+                // priority than the system libfontconfig.so.1, causing GTK's
+                // libpangoft2 to resolve its fontconfig calls through Ghostty's
+                // bundled copy and corrupting shared cache state → segfault.
+                // See: https://github.com/ghostty-org/ghostty/discussions/10568
+                if (target.result.os.tag == .linux) {
+                    step.setVersionScript(fontconfig_dep.path("fontconfig.map"));
+                }
             }
         }
     }

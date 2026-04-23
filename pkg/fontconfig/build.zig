@@ -126,6 +126,14 @@ fn buildLib(b: *std.Build, module: *std.Build.Module, options: anytype) !*std.Bu
         // https://gitlab.freedesktop.org/fontconfig/fontconfig/-/merge_requests/231
         "-fno-sanitize=undefined",
         "-fno-sanitize-trap=undefined",
+
+        // Prevent fontconfig symbols from being exported into the executable's
+        // dynamic symbol table. Without this, libpangoft2 (loaded by GTK) resolves
+        // its fontconfig calls to Ghostty's bundled copy via symbol interposition,
+        // causing two concurrent fontconfig instances that share mmap'd cache pages
+        // and crash in FcCompare (fcmatch.c:622) when those pages are unmapped.
+        // See: https://github.com/ghostty-org/ghostty/discussions/10568
+        "-fvisibility=hidden",
     });
 
     switch (target.result.ptrBitWidth()) {

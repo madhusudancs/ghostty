@@ -1,0 +1,16 @@
+# Version script to prevent fontconfig symbol interposition.
+#
+# When Ghostty statically bundles fontconfig, its symbols appear in the
+# executable's dynamic symbol table with higher priority than the system
+# libfontconfig.so.1. This causes libpangoft2 (loaded by GTK) to resolve
+# its fontconfig calls to Ghostty's bundled copy instead of the system
+# library, creating two concurrent fontconfig instances sharing mmap'd
+# cache state → crash in FcCompare (fcmatch.c).
+#
+# By making all Fc* symbols local, we prevent interposition: libpangoft2
+# correctly resolves its calls against the system libfontconfig.so.1.
+#
+# See: https://github.com/ghostty-org/ghostty/discussions/10568
+{
+  local: Fc*;
+};
